@@ -1,0 +1,12 @@
+# Нужен только для установки через командную строку (npx wrangler deploy).
+# Через сайт Cloudflare этот файл не нужен — см. README.md.
+name = "ogonek-bot"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[kv_namespaces]]
+binding = "DB"
+id = "ВСТАВЬТЕ_ID_KV_ХРАНИЛИЩА"
+
+[triggers]
+crons = ["0 18 * * *"]
