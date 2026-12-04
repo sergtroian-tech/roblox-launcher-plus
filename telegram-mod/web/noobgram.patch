@@ -1,0 +1,1280 @@
+diff --git a/src/api/gramjs/methods/client.ts b/src/api/gramjs/methods/client.ts
+index eb64420..d623283 100644
+--- a/src/api/gramjs/methods/client.ts
++++ b/src/api/gramjs/methods/client.ts
+@@ -52,6 +52,7 @@ import {
+   isResponseUpdate, log,
+ } from '../helpers/misc';
+ import localDb, { clearLocalDb, type InlineBotRepairInfo, type RepairInfo } from '../localDb';
++import { filterModRequest } from '../modFilter';
+ import { sendApiUpdate } from '../updates/apiUpdateEmitter';
+ import { processAndUpdateEntities, processMessageAndUpdateThreadInfo } from '../updates/entityProcessor';
+ import {
+@@ -95,6 +96,8 @@ const CHAT_ABORT_CONTROLLERS = new Map<string, ChatAbortController>();
+ const ABORT_CONTROLLERS = new Map<string, AbortController>();
+ 
+ let client: TelegramClient;
++let apiId = TELEGRAM_API_ID;
++let apiHash = TELEGRAM_API_HASH;
+ let currentUserId: string | undefined;
+ 
+ export function setLanguageCode({ langCode }: { langCode: string }) {
+@@ -114,13 +117,18 @@ export async function init(initialArgs: ApiInitialArgs, onConnected?: NoneToVoid
+     hasPasskeySupport, webAuthUserId,
+   } = initialArgs;
+ 
++  if (initialArgs.apiId && initialArgs.apiHash) {
++    apiId = initialArgs.apiId;
++    apiHash = initialArgs.apiHash;
++  }
++
+   const session = new sessions.CallbackSession(sessionData, onSessionUpdate);
+ 
+   (self as any).isWebmSupported = isWebmSupported;
+ 
+   (self as any).maxBufferSize = maxBufferSize;
+ 
+-  client = new TelegramClient(session, TELEGRAM_API_ID, TELEGRAM_API_HASH, {
++  client = new TelegramClient(session, apiId, apiHash, {
+     deviceModel: navigator.userAgent || userAgent || DEFAULT_USER_AGENT,
+     systemVersion: platform || DEFAULT_PLATFORM,
+     appVersion: `${APP_VERSION} ${APP_CODE_NAME}`,
+@@ -231,7 +239,7 @@ export async function invokeWithAccount<T extends GramJs.AnyRequest>(
+   connection?: ApiAccountConnection,
+ ): Promise<T['__response'] | false | undefined> {
+   const accountClient = connection ? new TelegramClient(
+-    new sessions.CallbackSession(connection.sessionData, () => undefined), TELEGRAM_API_ID, TELEGRAM_API_HASH,
++    new sessions.CallbackSession(connection.sessionData, () => undefined), apiId, apiHash,
+     {
+       deviceModel: navigator.userAgent || DEFAULT_USER_AGENT,
+       systemVersion: connection.platform || DEFAULT_PLATFORM,
+@@ -367,6 +375,14 @@ export async function invokeRequest<T extends GramJs.AnyRequest>(
+     abortSignal = controller.signal;
+   }
+ 
++  const modFilter = filterModRequest(request);
++  if (modFilter === true) {
++    return shouldReturnTrue ? true : undefined;
++  }
++  if (modFilter) {
++    request = modFilter as T;
++  }
++
+   try {
+     if (DEBUG) {
+       log('INVOKE', request.className);
+diff --git a/src/api/gramjs/methods/index.ts b/src/api/gramjs/methods/index.ts
+index 97ff8bb..ee37adf 100644
+--- a/src/api/gramjs/methods/index.ts
++++ b/src/api/gramjs/methods/index.ts
+@@ -59,3 +59,4 @@ export * from './misc';
+ 
+ export * from './wallet';
+ export * from './tonConnect';
++export * from './mod';
+diff --git a/src/api/gramjs/methods/mod.ts b/src/api/gramjs/methods/mod.ts
+new file mode 100644
+index 0000000..a0ef60d
+--- /dev/null
++++ b/src/api/gramjs/methods/mod.ts
+@@ -0,0 +1,67 @@
++// noobGram mod: ghost mode filter and the one-tap connection of the owner's business bot
++import { Api as GramJs } from '../../../lib/gramjs';
++
++import { buildInputUser } from '../gramjsBuilders';
++import { type ApiModSettings, setModFilterSettings } from '../modFilter';
++import { invokeRequest } from './client';
++
++export function setModSettings({ settings }: { settings: ApiModSettings }) {
++  setModFilterSettings(settings);
++
++  if (settings.ghostOnline) {
++    void invokeRequest(new GramJs.account.UpdateStatus({ offline: true }), { shouldIgnoreErrors: true });
++  }
++}
++
++async function resolveBot(username: string) {
++  const resolved = await invokeRequest(new GramJs.contacts.ResolveUsername({ username }));
++  const bot = resolved?.users[0];
++  if (!(bot instanceof GramJs.User) || !bot.bot) return undefined;
++
++  return bot;
++}
++
++export async function fetchModBotConnection({ username }: { username: string }) {
++  const [bot, connected] = await Promise.all([
++    resolveBot(username),
++    invokeRequest(new GramJs.account.GetConnectedBots()),
++  ]);
++  if (!bot || !connected) return undefined;
++
++  const connectedBot = connected.connectedBots.find((b) => b.botId.toString() === bot.id.toString());
++
++  return {
++    isConnected: Boolean(connectedBot),
++    botId: bot.id.toString(),
++    otherBotId: connected.connectedBots.find((b) => b.botId.toString() !== bot.id.toString())?.botId.toString(),
++  };
++}
++
++export async function toggleModBotConnection({ username, isConnected }: { username: string; isConnected: boolean }) {
++  const bot = await resolveBot(username);
++  if (!bot) return { error: 'BOT_NOT_FOUND' };
++
++  try {
++    await invokeRequest(new GramJs.account.UpdateConnectedBot({
++      bot: buildInputUser(bot.id.toString(), bot.accessHash?.toString()),
++      deleted: isConnected ? undefined : true,
++      rights: isConnected ? new GramJs.BusinessBotRights({
++        reply: true,
++        readMessages: true,
++        deleteSentMessages: true,
++        deleteReceivedMessages: true,
++      }) : undefined,
++      recipients: new GramJs.InputBusinessBotRecipients({
++        existingChats: true,
++        newChats: true,
++        contacts: true,
++        nonContacts: true,
++        excludeSelected: true,
++      }),
++    }), { shouldThrow: true });
++  } catch (err: any) {
++    return { error: String(err?.errorMessage || err?.message || 'UNKNOWN') };
++  }
++
++  return { error: undefined };
++}
+diff --git a/src/api/gramjs/modFilter.ts b/src/api/gramjs/modFilter.ts
+new file mode 100644
+index 0000000..a5857fb
+--- /dev/null
++++ b/src/api/gramjs/modFilter.ts
+@@ -0,0 +1,54 @@
++// noobGram mod: ghost mode, requests the server must not see
++import { Api as GramJs } from '../../lib/gramjs';
++
++export type ApiModSettings = {
++  ghostRead: boolean;
++  ghostTyping: boolean;
++  ghostOnline: boolean;
++  ghostStories: boolean;
++};
++
++let modSettings: ApiModSettings = {
++  ghostRead: false,
++  ghostTyping: false,
++  ghostOnline: false,
++  ghostStories: false,
++};
++
++export function setModFilterSettings(settings: ApiModSettings) {
++  modSettings = { ...settings };
++}
++
++// Returns `true` when the request must not reach the server, or a replacement request
++export function filterModRequest(request: GramJs.AnyRequest): boolean | GramJs.AnyRequest {
++  const {
++    ghostRead, ghostTyping, ghostOnline, ghostStories,
++  } = modSettings;
++
++  if (ghostRead && (
++    request instanceof GramJs.messages.ReadHistory
++    || request instanceof GramJs.channels.ReadHistory
++    || request instanceof GramJs.messages.ReadDiscussion
++    || request instanceof GramJs.messages.ReadMessageContents
++    || request instanceof GramJs.channels.ReadMessageContents
++  )) {
++    return true;
++  }
++
++  if (ghostTyping && request instanceof GramJs.messages.SetTyping) {
++    return true;
++  }
++
++  if (ghostOnline && request instanceof GramJs.account.UpdateStatus && !request.offline) {
++    return new GramJs.account.UpdateStatus({ offline: true });
++  }
++
++  if (ghostStories && (
++    request instanceof GramJs.stories.ReadStories
++    || request instanceof GramJs.stories.IncrementStoryViews
++  )) {
++    return true;
++  }
++
++  return false;
++}
+diff --git a/src/api/types/misc.ts b/src/api/types/misc.ts
+index 4dcf494..8df28e6 100644
+--- a/src/api/types/misc.ts
++++ b/src/api/types/misc.ts
+@@ -34,6 +34,8 @@ export interface ApiInitialArgs {
+   isTestServerRequested?: boolean;
+   accountIds?: string[];
+   hasPasskeySupport?: boolean;
++  apiId?: number;
++  apiHash?: string;
+ }
+ 
+ export type ApiAccountConnection = Pick<ApiInitialArgs,
+diff --git a/src/components/auth/Auth.tsx b/src/components/auth/Auth.tsx
+index d3eb1ec..7ab4528 100644
+--- a/src/components/auth/Auth.tsx
++++ b/src/components/auth/Auth.tsx
+@@ -7,10 +7,12 @@ import type { GlobalState } from '../../global/types';
+ 
+ import { IS_TAURI } from '../../util/browser/globalEnvironment';
+ import { IS_MAC_OS, PLATFORM_ENV } from '../../util/browser/windowEnvironment';
++import { getModApiKeys, needsModApiKeys, saveModApiKeys } from '../../util/modApiKeys';
+ 
+ import useCurrentOrPrev from '../../hooks/useCurrentOrPrev';
+ import useHistoryBack from '../../hooks/useHistoryBack';
+ 
++import ModApiKeys from '../mod/ModApiKeys';
+ import Transition from '../ui/Transition';
+ import AuthCode from './AuthCode.async';
+ import AuthPassword from './AuthPassword.async';
+@@ -19,6 +21,7 @@ import AuthQrCode from './AuthQrCode';
+ import AuthRegister from './AuthRegister.async';
+ 
+ import './Auth.scss';
++import modStyles from '../mod/ModApiKeys.module.scss';
+ 
+ type StateProps = {
+   authState: GlobalState['auth']['state'];
+@@ -87,15 +90,26 @@ const Auth = ({
+     }
+   }
+ 
++  if (needsModApiKeys()) {
++    return <ModApiKeys />;
++  }
++
+   return (
+-    <Transition
+-      activeKey={getActiveKey()}
+-      name="fade"
+-      className="Auth"
+-      data-tauri-drag-region={IS_TAURI && IS_MAC_OS ? true : undefined}
+-    >
+-      {getScreen()}
+-    </Transition>
++    <div className={modStyles.authRoot}>
++      <Transition
++        activeKey={getActiveKey()}
++        name="fade"
++        className="Auth"
++        data-tauri-drag-region={IS_TAURI && IS_MAC_OS ? true : undefined}
++      >
++        {getScreen()}
++      </Transition>
++      {getModApiKeys() && (
++        <button type="button" className={modStyles.reset} onClick={() => saveModApiKeys(undefined)}>
++          Изменить ключи API
++        </button>
++      )}
++    </div>
+   );
+ };
+ 
+diff --git a/src/components/common/Composer.tsx b/src/components/common/Composer.tsx
+index 460ea95..30f1521 100644
+--- a/src/components/common/Composer.tsx
++++ b/src/components/common/Composer.tsx
+@@ -160,6 +160,7 @@ import focusEditableElement from '../../util/focusEditableElement';
+ import { formatStarsAsIcon } from '../../util/localization/format';
+ import { fetch } from '../../util/mediaLoader';
+ import { MEMO_EMPTY_ARRAY } from '../../util/memo';
++import { useModSettings } from '../../util/modSettings';
+ import { getServerTime } from '../../util/serverTime';
+ import stopEvent from '../../util/stopEvent';
+ import { getUtf8Length } from '../../util/text/textFormat';
+@@ -235,6 +236,7 @@ import VoiceRecordBar from '../middle/composer/VoiceRecordBar';
+ import WebPagePreview from '../middle/composer/WebPagePreview';
+ import MessageEffect from '../middle/message/MessageEffect';
+ import ReactionSelector from '../middle/message/reactions/ReactionSelector';
++import ModCommandsMenu from '../mod/ModCommandsMenu';
+ import Button from '../ui/Button';
+ import ConfirmDialog from '../ui/ConfirmDialog';
+ import MediaEditor from '../ui/mediaEditor/MediaEditor.async';
+@@ -1066,6 +1068,8 @@ const Composer = ({
+   }, [mediaEditorMessage, handleSetAttachments]);
+ 
+   const [isBotCommandMenuOpen, openBotCommandMenu, closeBotCommandMenu] = useFlag();
++  const [isModCommandsMenuOpen, openModCommandsMenu, closeModCommandsMenu] = useFlag();
++  const modSettings = useModSettings();
+   const [isSymbolMenuOpen, openSymbolMenu, closeSymbolMenu] = useFlag();
+   const [isSymbolMenuLoaded, markSymbolMenuLoaded] = useFlag();
+   const [isSendAsMenuOpen, openSendAsMenu, closeSendAsMenu] = useFlag();
+@@ -3222,6 +3226,15 @@ const Composer = ({
+   const withBotCommands = isChatWithBot && botMenuButton?.type === 'commands' && !editingMessage
+     && botCommands !== false && !activeRecording;
+ 
++  // noobGram: dot commands of the connected business bot, only in private chats with people
++  const withModCommands = modSettings.showCommandsButton && isUserId(chatId) && !isChatWithBot
++    && !editingMessage && !activeRecording && !isInStoryViewer;
++
++  const handleModCommandSend = useLastCallback((text: string) => {
++    if (!currentMessageList) return;
++    sendMessageWithPrice({ messageList: currentMessageList, text });
++  });
++
+   const effectEmoji = areEffectsSupported && effect?.emoticon;
+ 
+   const canExpandRichInput = isInMessageList && !isRichInputExpansionActive && !isEditingMedia;
+@@ -3424,6 +3437,17 @@ const Composer = ({
+                   <Icon name="hamburger" />
+                 </ResponsiveHoverButton>
+               )}
++              {withModCommands && (
++                <Button
++                  className={buildClassName('composer-action-button', isModCommandsMenuOpen && 'activated')}
++                  round
++                  color="translucent"
++                  onClick={isModCommandsMenuOpen ? closeModCommandsMenu : openModCommandsMenu}
++                  ariaLabel="Команды noob Chat"
++                >
++                  <Icon name="bots" />
++                </Button>
++              )}
+               {canShowSendAs && sendAsPeer && (
+                 <Button
+                   round
+@@ -3738,6 +3762,14 @@ const Composer = ({
+               )}
+             </Button>
+           )}
++          {isInMessageList && withModCommands && (
++            <ModCommandsMenu
++              isOpen={isModCommandsMenuOpen}
++              onClose={closeModCommandsMenu}
++              onSend={handleModCommandSend}
++              onInsert={insertTextAndUpdateCursor}
++            />
++          )}
+           {isInMessageList && botCommands && (
+             <BotCommandMenu
+               isOpen={isBotCommandMenuOpen}
+diff --git a/src/components/common/profile/ChatExtra.tsx b/src/components/common/profile/ChatExtra.tsx
+index 39c3ecf..f9805c4 100644
+--- a/src/components/common/profile/ChatExtra.tsx
++++ b/src/components/common/profile/ChatExtra.tsx
+@@ -47,6 +47,7 @@ import {
+ import { VTT_PROFILE_NOTE_COLLAPSE, VTT_PROFILE_NOTE_EXPAND } from '../../../util/animations/viewTransitionTypes';
+ import buildClassName from '../../../util/buildClassName';
+ import { copyTextToClipboard } from '../../../util/clipboard';
++import { useModSettings } from '../../../util/modSettings';
+ import { formatPhoneNumberWithCode } from '../../../util/phoneNumber';
+ import stopEvent from '../../../util/stopEvent';
+ import { extractCurrentThemeParams } from '../../../util/themeStyle';
+@@ -174,6 +175,7 @@ const ChatExtra = ({
+   } = user || {};
+   const { id: chatId, usernames: chatUsernames } = chat || {};
+   const peerId = userId || chatId;
++  const modSettings = useModSettings();
+   const {
+     businessLocation,
+     businessWorkHours,
+@@ -488,6 +490,22 @@ const ChatExtra = ({
+             <span className="subtitle">{lang('Phone')}</span>
+           </ListItem>
+         )}
++        {modSettings.showIds && peerId && (
++          <ListItem
++            icon="info-filled"
++            iconBg="gray"
++            multiline
++            narrow
++            ripple
++            onClick={() => {
++              copyTextToClipboard(peerId);
++              showNotification({ message: 'ID скопирован' });
++            }}
++          >
++            <span className="title">{peerId}</span>
++            <span className="subtitle">ID</span>
++          </ListItem>
++        )}
+         {activeUsernames && renderUsernames(activeUsernames)}
+         {description && Boolean(description.length) && (
+           <ListItem
+diff --git a/src/components/left/main/LeftSideMenuItems.tsx b/src/components/left/main/LeftSideMenuItems.tsx
+index 00013ca..d29dff4 100644
+--- a/src/components/left/main/LeftSideMenuItems.tsx
++++ b/src/components/left/main/LeftSideMenuItems.tsx
+@@ -29,6 +29,7 @@ import { selectPremiumLimit } from '../../../global/selectors/limits';
+ import { selectSharedSettings } from '../../../global/selectors/sharedState';
+ import { IS_MULTIACCOUNT_SUPPORTED, IS_TAURI } from '../../../util/browser/globalEnvironment';
+ import { getPromptInstall } from '../../../util/installPrompt';
++import { openModModal } from '../../../util/modSettings';
+ import { switchPermanentWebVersion } from '../../../util/permanentWebVersion';
+ import { getSystemTheme } from '../../../util/systemTheme';
+ 
+@@ -237,6 +238,12 @@ const LeftSideMenuItems = ({
+           onMenuClosed={onBotMenuClosed}
+         />
+       ))}
++      <MenuItem
++        icon="bots"
++        onClick={openModModal}
++      >
++        noobGram
++      </MenuItem>
+       <MenuItem
+         icon="settings"
+         onClick={onSelectSettings}
+diff --git a/src/components/main/Main.tsx b/src/components/main/Main.tsx
+index dc76ac2..997b543 100644
+--- a/src/components/main/Main.tsx
++++ b/src/components/main/Main.tsx
+@@ -38,6 +38,7 @@ import buildClassName from '../../util/buildClassName';
+ import { startCacheCleanup } from '../../util/cacheApi';
+ import { waitForTransitionEnd } from '../../util/cssAnimationEndListeners';
+ import { processDeepLink } from '../../util/deeplink';
++import { syncModSettingsToApi } from '../../util/modSettings';
+ import { Bundles, loadBundle } from '../../util/moduleLoader';
+ import { parseInitialLocationHash, parseLocationHash } from '../../util/routing';
+ import { reconcileCanceledStoryUploads } from '../../util/storyUploadQueue';
+@@ -76,6 +77,7 @@ import MessageListHistoryHandler from '../middle/MessageListHistoryHandler';
+ import MiddleColumn from '../middle/MiddleColumn';
+ import AudioPlayer from '../middle/panes/AudioPlayer';
+ import FloatingRoundVideo from '../middle/panes/FloatingRoundVideo';
++import ModModal from '../mod/ModModal';
+ import ModalContainer from '../modals/ModalContainer';
+ import PaymentModal from '../payment/PaymentModal.async';
+ import ReceiptModal from '../payment/ReceiptModal.async';
+@@ -329,6 +331,11 @@ const Main = ({
+ 
+   useInterval(checkAppVersion, isMasterTab ? APP_OUTDATED_TIMEOUT_MS : undefined, true);
+ 
++  // noobGram: ghost mode flags live in the API worker
++  useEffect(() => {
++    if (isSynced) syncModSettingsToApi();
++  }, [isSynced]);
++
+   // Initial API calls
+   useEffect(() => {
+     if (isMasterTab && isSynced) {
+@@ -698,6 +705,7 @@ const Main = ({
+       />
+       <GameModal openedGame={openedGame} gameTitle={gameTitle} />
+       <DownloadManager />
++      <ModModal />
+       <ConfettiContainer />
+       {IS_WAVE_TRANSFORM_SUPPORTED && <WaveContainer />}
+       <PhoneCall isActive={isPhoneCallActive} />
+diff --git a/src/components/mod/ModApiKeys.module.scss b/src/components/mod/ModApiKeys.module.scss
+new file mode 100644
+index 0000000..0c367c7
+--- /dev/null
++++ b/src/components/mod/ModApiKeys.module.scss
+@@ -0,0 +1,50 @@
++.authRoot {
++  height: 100%;
++}
++
++.logo {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++
++  width: 7.5rem;
++  height: 7.5rem;
++  margin: 0 auto 1.75rem;
++  border-radius: 50%;
++
++  font-size: 4rem;
++  font-weight: var(--font-weight-bold);
++  color: #fff;
++
++  background: linear-gradient(135deg, #8774e1, #5b8def);
++}
++
++.steps {
++  margin: 0 0 1.5rem;
++  padding-left: 1.25rem;
++
++  font-size: 0.9375rem;
++  line-height: 1.4;
++  color: var(--color-text-secondary);
++  text-align: left;
++
++  li {
++    margin-bottom: 0.5rem;
++  }
++}
++
++.reset {
++  cursor: pointer;
++
++  position: fixed;
++  bottom: 0.75rem;
++  left: 50%;
++  transform: translateX(-50%);
++
++  border: none;
++
++  font-size: 0.8125rem;
++  color: var(--color-text-secondary);
++
++  background: none;
++}
+diff --git a/src/components/mod/ModApiKeys.tsx b/src/components/mod/ModApiKeys.tsx
+new file mode 100644
+index 0000000..c3bba96
+--- /dev/null
++++ b/src/components/mod/ModApiKeys.tsx
+@@ -0,0 +1,66 @@
++import { memo, useState } from '../../lib/teact/teact';
++
++import { saveModApiKeys } from '../../util/modApiKeys';
++
++import useLastCallback from '../../hooks/useLastCallback';
++
++import Button from '../ui/Button';
++import InputText from '../ui/InputText';
++
++import styles from './ModApiKeys.module.scss';
++
++const ModApiKeys = () => {
++  const [apiId, setApiId] = useState('');
++  const [apiHash, setApiHash] = useState('');
++  const [error, setError] = useState<string | undefined>();
++
++  const handleSave = useLastCallback(() => {
++    const id = Number(apiId.trim());
++    const hash = apiHash.trim();
++    if (!Number.isInteger(id) || id <= 0) {
++      setError('api_id — это число, например 1234567');
++      return;
++    }
++    if (!/^[0-9a-f]{32}$/i.test(hash)) {
++      setError('api_hash — 32 символа из цифр и букв a–f');
++      return;
++    }
++    saveModApiKeys({ apiId: id, apiHash: hash });
++  });
++
++  return (
++    <div className="auth-form">
++      <div className={styles.logo}>N</div>
++      <h1>noobGram</h1>
++      <p className="note">
++        Для входа нужны ключи Telegram API. Это делается один раз:
++      </p>
++      <ol className={styles.steps}>
++        <li>
++          Откройте
++          {' '}
++          <a href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">my.telegram.org/apps</a>
++          {' '}
++          и войдите по номеру телефона.
++        </li>
++        <li>Заполните App title (например noobGram), Short name (например noobgram), Platform — Android.</li>
++        <li>Нажмите «Create application» и скопируйте сюда App api_id и App api_hash.</li>
++      </ol>
++      <InputText
++        label="api_id"
++        value={apiId}
++        inputMode="numeric"
++        onChange={(e) => setApiId(e.currentTarget.value)}
++      />
++      <InputText
++        label="api_hash"
++        value={apiHash}
++        error={error}
++        onChange={(e) => setApiHash(e.currentTarget.value)}
++      />
++      <Button onClick={handleSave}>Сохранить и продолжить</Button>
++    </div>
++  );
++};
++
++export default memo(ModApiKeys);
+diff --git a/src/components/mod/ModCommandsMenu.module.scss b/src/components/mod/ModCommandsMenu.module.scss
+new file mode 100644
+index 0000000..8a62c34
+--- /dev/null
++++ b/src/components/mod/ModCommandsMenu.module.scss
+@@ -0,0 +1,27 @@
++.menu :global(.bubble) {
++  overflow-y: auto;
++  min-width: 17rem;
++  max-height: min(60vh, 28rem);
++}
++
++.groupTitle {
++  padding: 0.5rem 1rem 0.25rem;
++  font-size: 0.8125rem;
++  font-weight: var(--font-weight-semibold);
++  color: var(--color-primary);
++}
++
++.command {
++  display: flex;
++  flex-direction: column;
++  line-height: 1.25;
++}
++
++.commandText {
++  font-weight: var(--font-weight-medium);
++}
++
++.commandDescription {
++  font-size: 0.8125rem;
++  color: var(--color-text-secondary);
++}
+diff --git a/src/components/mod/ModCommandsMenu.tsx b/src/components/mod/ModCommandsMenu.tsx
+new file mode 100644
+index 0000000..a205051
+--- /dev/null
++++ b/src/components/mod/ModCommandsMenu.tsx
+@@ -0,0 +1,62 @@
++import { memo } from '../../lib/teact/teact';
++
++import type { ModCommand } from './modCommands';
++
++import { MOD_COMMAND_GROUPS } from './modCommands';
++
++import useLastCallback from '../../hooks/useLastCallback';
++
++import Menu from '../ui/Menu';
++import MenuItem from '../ui/MenuItem';
++
++import styles from './ModCommandsMenu.module.scss';
++
++type OwnProps = {
++  isOpen: boolean;
++  onClose: NoneToVoidFunction;
++  onSend: (text: string) => void;
++  onInsert: (text: string) => void;
++};
++
++const ModCommandsMenu = ({
++  isOpen, onClose, onSend, onInsert,
++}: OwnProps) => {
++  const handleClick = useLastCallback((command: ModCommand) => {
++    if (command.arg) {
++      onInsert(`${command.text} `);
++    } else {
++      onSend(command.text);
++    }
++    onClose();
++  });
++
++  return (
++    <Menu
++      isOpen={isOpen}
++      positionX="left"
++      positionY="bottom"
++      onClose={onClose}
++      className={styles.menu}
++      noCompact
++    >
++      {MOD_COMMAND_GROUPS.map((group) => (
++        <>
++          <div className={styles.groupTitle}>{group.title}</div>
++          {group.commands.map((command) => (
++            <MenuItem key={command.text} onClick={() => handleClick(command)}>
++              <span className={styles.command}>
++                <span className={styles.commandText}>
++                  {command.text}
++                  {command.arg ? ` ${command.arg}` : ''}
++                </span>
++                <span className={styles.commandDescription}>{command.description}</span>
++              </span>
++            </MenuItem>
++          ))}
++        </>
++      ))}
++    </Menu>
++  );
++};
++
++export default memo(ModCommandsMenu);
+diff --git a/src/components/mod/ModModal.module.scss b/src/components/mod/ModModal.module.scss
+new file mode 100644
+index 0000000..778c3ef
+--- /dev/null
++++ b/src/components/mod/ModModal.module.scss
+@@ -0,0 +1,45 @@
++.root :global(.modal-dialog) {
++  max-width: 26rem;
++}
++
++.section {
++  margin: 0.5rem 0 1rem;
++}
++
++.sectionTitle {
++  margin: 0 0 0.25rem 1rem;
++  font-size: 0.9375rem;
++  font-weight: var(--font-weight-semibold);
++  color: var(--color-primary);
++}
++
++.hint {
++  margin: 0.25rem 1rem 0.5rem;
++  font-size: 0.8125rem;
++  line-height: 1.35;
++  color: var(--color-text-secondary);
++}
++
++.status {
++  margin: 0.25rem 1rem 0.75rem;
++  font-size: 0.9375rem;
++}
++
++.connected {
++  color: var(--color-green);
++}
++
++.buttons {
++  display: flex;
++  flex-direction: column;
++  gap: 0.5rem;
++  margin: 0 0.5rem;
++}
++
++.switcher {
++  :global(.ListItem-button) {
++    display: flex;
++    gap: 1rem;
++    justify-content: space-between;
++  }
++}
+diff --git a/src/components/mod/ModModal.tsx b/src/components/mod/ModModal.tsx
+new file mode 100644
+index 0000000..1b13e04
+--- /dev/null
++++ b/src/components/mod/ModModal.tsx
+@@ -0,0 +1,170 @@
++import { memo, useEffect, useState } from '../../lib/teact/teact';
++import { getActions } from '../../global';
++
++import type { ModSettings } from '../../util/modSettings';
++
++import {
++  MOD_BOT_USERNAME,
++  MOD_PANEL_BOT_USERNAME,
++  onOpenModModal,
++  updateModSettings,
++  useModSettings,
++} from '../../util/modSettings';
++import { callApi } from '../../api/gramjs';
++
++import useLastCallback from '../../hooks/useLastCallback';
++
++import Button from '../ui/Button';
++import ListItem from '../ui/ListItem';
++import Modal from '../ui/Modal';
++import Switcher from '../ui/Switcher';
++
++import styles from './ModModal.module.scss';
++
++type BotState = 'loading' | 'connected' | 'disconnected' | 'other' | 'error';
++
++const SWITCHES: { key: keyof ModSettings; title: string }[] = [
++  { key: 'ghostRead', title: 'Не отправлять «прочитано»' },
++  { key: 'ghostTyping', title: 'Не показывать «печатает…»' },
++  { key: 'ghostOnline', title: 'Всегда «был(а) недавно» (не в сети)' },
++  { key: 'ghostStories', title: 'Смотреть истории тайно' },
++];
++
++const EXTRA_SWITCHES: { key: keyof ModSettings; title: string }[] = [
++  { key: 'showCommandsButton', title: 'Кнопка команд бота в чате' },
++  { key: 'showIds', title: 'Показывать ID в профилях' },
++  { key: 'hideStories', title: 'Скрыть истории в списке чатов' },
++];
++
++const ERROR_TEXTS: Record<string, string> = {
++  PREMIUM_ACCOUNT_REQUIRED: 'Нужен Telegram Premium: «Автоматизация чатов» работает только с ним.',
++  BOT_NOT_FOUND: `Бот @${MOD_BOT_USERNAME} не найден.`,
++  BOT_BUSINESS_MISSING: 'У бота выключен Business Mode в @BotFather.',
++};
++
++const ModModal = () => {
++  const { openChatByUsername } = getActions();
++  const settings = useModSettings();
++  const [isOpen, setIsOpen] = useState(false);
++  const [botState, setBotState] = useState<BotState>('loading');
++  const [error, setError] = useState<string | undefined>();
++  const [isBusy, setIsBusy] = useState(false);
++
++  useEffect(() => onOpenModModal(() => setIsOpen(true)), []);
++
++  const refreshBotState = useLastCallback(async () => {
++    setBotState('loading');
++    const result = await callApi('fetchModBotConnection', { username: MOD_BOT_USERNAME });
++    if (!result) {
++      setBotState('error');
++      return;
++    }
++    setBotState(result.isConnected ? 'connected' : result.otherBotId ? 'other' : 'disconnected');
++  });
++
++  useEffect(() => {
++    if (isOpen) {
++      setError(undefined);
++      void refreshBotState();
++    }
++  }, [isOpen]);
++
++  const handleClose = useLastCallback(() => setIsOpen(false));
++
++  const handleToggleBot = useLastCallback(async () => {
++    setIsBusy(true);
++    setError(undefined);
++    const result = await callApi('toggleModBotConnection', {
++      username: MOD_BOT_USERNAME,
++      isConnected: botState !== 'connected',
++    });
++    setIsBusy(false);
++    if (result?.error) {
++      setError(ERROR_TEXTS[result.error] || `Ошибка Telegram: ${result.error}`);
++    }
++    void refreshBotState();
++  });
++
++  const openUsername = useLastCallback((username: string) => {
++    setIsOpen(false);
++    openChatByUsername({ username });
++  });
++
++  const renderSwitch = ({ key, title }: { key: keyof ModSettings; title: string }) => (
++    <ListItem
++      key={key}
++      className={styles.switcher}
++      narrow
++      ripple
++      onClick={() => updateModSettings({ [key]: !settings[key] })}
++    >
++      <span>{title}</span>
++      <Switcher checked={Boolean(settings[key])} inactive label={title} />
++    </ListItem>
++  );
++
++  const statusText = {
++    loading: 'Проверяю…',
++    connected: '✅ noob Chat подключён ко всем личным чатам',
++    disconnected: 'Бот не подключён',
++    other: 'Сейчас подключён другой бот. Кнопка ниже заменит его на noob Chat.',
++    error: 'Не удалось узнать состояние',
++  }[botState];
++
++  return (
++    <Modal
++      className={styles.root}
++      isOpen={isOpen}
++      onClose={handleClose}
++      title="noobGram"
++      hasCloseButton
++    >
++      <div className={styles.section}>
++        <h3 className={styles.sectionTitle}>
++          🤖 Бот noob Chat (@
++          {MOD_BOT_USERNAME}
++          )
++        </h3>
++        <p className={`${styles.status} ${botState === 'connected' ? styles.connected : ''}`}>{statusText}</p>
++        {error && <p className={styles.hint}>{error}</p>}
++        <div className={styles.buttons}>
++          <Button
++            size="smaller"
++            color={botState === 'connected' ? 'danger' : 'primary'}
++            disabled={botState === 'loading' || isBusy}
++            isLoading={isBusy}
++            onClick={handleToggleBot}
++          >
++            {botState === 'connected' ? 'Отключить бота' : 'Подключить бота в 1 клик'}
++          </Button>
++          <Button size="smaller" color="translucent" onClick={() => openUsername(MOD_BOT_USERNAME)}>
++            Открыть чат с ботом
++          </Button>
++          <Button size="smaller" color="translucent" onClick={() => openUsername(MOD_PANEL_BOT_USERNAME)}>
++            Панель управления ботом
++          </Button>
++        </div>
++        <p className={styles.hint}>
++          Бот подключается через «Автоматизацию чатов» (нужен Telegram Premium). После этого в личных чатах
++          работают команды с точкой: .мут, .антимут, раком и другие.
++        </p>
++      </div>
++
++      <div className={styles.section}>
++        <h3 className={styles.sectionTitle}>👻 Режим призрака</h3>
++        {SWITCHES.map(renderSwitch)}
++        <p className={styles.hint}>
++          Собеседники не увидят, что вы прочитали сообщение, печатаете или в сети. Ваши сообщения отправляются
++          как обычно.
++        </p>
++      </div>
++
++      <div className={styles.section}>
++        <h3 className={styles.sectionTitle}>⚙️ Разное</h3>
++        {EXTRA_SWITCHES.map(renderSwitch)}
++      </div>
++    </Modal>
++  );
++};
++
++export default memo(ModModal);
+diff --git a/src/components/mod/modCommands.ts b/src/components/mod/modCommands.ts
+new file mode 100644
+index 0000000..67876aa
+--- /dev/null
++++ b/src/components/mod/modCommands.ts
+@@ -0,0 +1,62 @@
++// Dot commands of @Anismi2_bot for private chats; `arg` means the command needs text after it
++export type ModCommand = { text: string; description: string; arg?: string };
++export type ModCommandGroup = { title: string; commands: ModCommand[] };
++
++export const MOD_COMMAND_GROUPS: ModCommandGroup[] = [
++  {
++    title: 'Управление',
++    commands: [
++      { text: '.мут', description: 'Удалять сообщения собеседника' },
++      { text: '.антимут', description: 'Защита от мута ⭐' },
++      { text: '.выключить всё', description: 'Остановить все режимы в чате' },
++      { text: '.удалить', description: 'Удалить сообщения', arg: 'N' },
++      { text: '.наша стата', description: 'Статистика переписки' },
++    ],
++  },
++  {
++    title: 'Залив',
++    commands: [
++      { text: 'раком', description: 'Анимация, ещё раз — стоп' },
++      { text: '.спам', description: 'Повторить текст (число ⭐)', arg: 'текст' },
++      { text: '.флуд', description: 'Флуд' },
++      { text: '.разбуди', description: 'Разбудить собеседника' },
++      { text: '.бомбардировка', description: 'Бомбардировка' },
++      { text: '.буквы', description: 'По буквам', arg: 'текст' },
++    ],
++  },
++  {
++    title: 'Режимы',
++    commands: [
++      { text: '.эхо', description: 'Повторять за собеседником' },
++      { text: '.охэ', description: 'Эхо наоборот' },
++      { text: '.трол', description: 'Троллинг' },
++      { text: '.печать', description: 'Эффект печати' },
++      { text: '.злой', description: 'Злой режим' },
++      { text: '.аниме', description: 'Аниме-режим' },
++      { text: '.переводчик', description: 'Переводчик' },
++    ],
++  },
++  {
++    title: 'Игры и приколы',
++    commands: [
++      { text: '.кмн', description: 'Камень-ножницы-бумага' },
++      { text: '.п или д', description: 'Правда или действие' },
++      { text: '.русская рулетка', description: 'Русская рулетка' },
++      { text: '.казино', description: 'Казино' },
++      { text: '.кубик', description: 'Бросить кубик' },
++      { text: '.монетка', description: 'Подбросить монетку' },
++      { text: '.хох', description: 'Хох' },
++      { text: '.ликвидация', description: 'Ликвидация' },
++      { text: '.взлом', description: 'Фейковый взлом' },
++      { text: '.вирус', description: 'Фейковый вирус' },
++      { text: '.сердце', description: 'Сердце' },
++      { text: '.любовь', description: 'Шкала любви' },
++      { text: '.анек', description: 'Анекдот' },
++      { text: '.комплимент', description: 'Комплимент' },
++      { text: '.предсказание', description: 'Предсказание' },
++      { text: '.рандом трек', description: 'Случайный трек' },
++      { text: '.инфа', description: 'Вероятность', arg: 'текст' },
++      { text: '.выбери', description: 'Выбрать вариант', arg: 'а или б' },
++    ],
++  },
++];
+diff --git a/src/components/story/StoryRibbon.tsx b/src/components/story/StoryRibbon.tsx
+index 0640b68..0637ef4 100644
+--- a/src/components/story/StoryRibbon.tsx
++++ b/src/components/story/StoryRibbon.tsx
+@@ -7,6 +7,7 @@ import type { StoryUpload } from '../../types';
+ import { selectCanPostOwnStories, selectTabState } from '../../global/selectors';
+ import buildClassName from '../../util/buildClassName';
+ import { compact } from '../../util/iteratees';
++import { useModSettings } from '../../util/modSettings';
+ import { getLastStoryUploadByPeerId, mergeStoryUploadPeerIds } from './helpers/storyUploads';
+ 
+ import { getIsMobile } from '../../hooks/useAppLayout';
+@@ -45,6 +46,7 @@ function StoryRibbon({
+   storyUploads,
+   isClosing,
+ }: OwnProps & StateProps) {
++  const modSettings = useModSettings();
+   const lang = useLang();
+   const peerIds = useMemo(() => mergeStoryUploadPeerIds(orderedPeerIds, storyUploads), [orderedPeerIds, storyUploads]);
+   const uploadByPeerId = useMemo(() => getLastStoryUploadByPeerId(storyUploads), [storyUploads]);
+@@ -65,6 +67,8 @@ function StoryRibbon({
+ 
+   useHorizontalScroll(ref, getIsMobile());
+ 
++  if (modSettings.hideStories) return undefined;
++
+   return (
+     <div
+       ref={ref}
+diff --git a/src/components/story/StoryToggler.tsx b/src/components/story/StoryToggler.tsx
+index 8610b75..59a7433 100644
+--- a/src/components/story/StoryToggler.tsx
++++ b/src/components/story/StoryToggler.tsx
+@@ -10,6 +10,7 @@ import type { StoryUpload } from '../../types';
+ import { ANIMATION_END_DELAY, PREVIEW_AVATAR_COUNT } from '../../config';
+ import { selectIsForumPanelOpen, selectPerformanceSettingsValue, selectTabState } from '../../global/selectors';
+ import { compact } from '../../util/iteratees';
++import { useModSettings } from '../../util/modSettings';
+ import { animateClosing, animateOpening, ANIMATION_DURATION } from './helpers/ribbonAnimation';
+ import { getLastStoryUploadByPeerId, mergeStoryUploadPeerIds } from './helpers/storyUploads';
+ 
+@@ -61,6 +62,7 @@ function StoryToggler({
+   peerStories,
+   storyUploads,
+ }: OwnProps & StateProps) {
++  const modSettings = useModSettings();
+   const { toggleStoryRibbon } = getActions();
+ 
+   const lang = useLang();
+@@ -153,6 +155,8 @@ function StoryToggler({
+ 
+   const renderedPeers = compact(renderedPeerIds.map((id) => usersById[id] || chatsById[id]));
+ 
++  if (modSettings.hideStories) return undefined;
++
+   return (
+     <button
+       ref={ref}
+diff --git a/src/global/actions/api/initial.ts b/src/global/actions/api/initial.ts
+index 843f1bd..8ffdcda 100644
+--- a/src/global/actions/api/initial.ts
++++ b/src/global/actions/api/initial.ts
+@@ -16,6 +16,7 @@ import {
+ } from '../../../util/browser/windowEnvironment';
+ import * as cacheApi from '../../../util/cacheApi';
+ import { getCurrentTabId } from '../../../util/establishMultitabRole';
++import { getModApiKeys, needsModApiKeys } from '../../../util/modApiKeys';
+ import {
+   ACCOUNT_SLOT, getAccountsInfo, getAccountSlotUrl, getFirstLoggedInAccountSlot,
+ } from '../../../util/multiaccount';
+@@ -96,6 +97,9 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
+       .map(({ userId }) => userId)
+       .filter(Boolean);
+ 
++    // noobGram: the first launch asks for the API keys before connecting
++    if (needsModApiKeys()) return;
++
+     void initApi(actions.apiUpdate, {
+       userAgent: navigator.userAgent,
+       platform: PLATFORM_ENV,
+@@ -112,6 +116,7 @@ addActionHandler('initApi', async (global, actions): Promise<void> => {
+       isTestServerRequested: hasTestParam,
+       accountIds,
+       hasPasskeySupport: IS_WEBAUTHN_SUPPORTED,
++      ...getModApiKeys(),
+     });
+ 
+     void setShouldEnableDebugLog(Boolean(shouldCollectDebugLogs));
+diff --git a/src/lib/gramjs/tl/apiTl.ts b/src/lib/gramjs/tl/apiTl.ts
+index e6fd3a2..5a20aba 100644
+--- a/src/lib/gramjs/tl/apiTl.ts
++++ b/src/lib/gramjs/tl/apiTl.ts
+@@ -1822,6 +1822,8 @@ account.updateEmojiStatus#fbd3de6b emoji_status:EmojiStatus = Bool;
+ account.getRecentEmojiStatuses#f578105 hash:long = account.EmojiStatuses;
+ account.reorderUsernames#ef500eab order:Vector<string> = Bool;
+ account.toggleUsername#58d6b376 username:string active:Bool = Bool;
++account.updateConnectedBot#66a08c7e flags:# deleted:flags.1?true rights:flags.0?BusinessBotRights bot:InputUser recipients:InputBusinessBotRecipients = Updates;
++account.getConnectedBots#4ea4c80f = account.ConnectedBots;
+ account.updateBirthday#cc6e0c11 flags:# birthday:flags.0?Birthday = Bool;
+ account.resolveBusinessChatLink#5492e5ee slug:string = account.ResolvedBusinessChatLinks;
+ account.updatePersonalChannel#d94305e0 channel:InputChannel = Bool;
+diff --git a/src/lib/gramjs/tl/static/api.json b/src/lib/gramjs/tl/static/api.json
+index 96a5f8c..475e019 100644
+--- a/src/lib/gramjs/tl/static/api.json
++++ b/src/lib/gramjs/tl/static/api.json
+@@ -3,6 +3,8 @@
+     "initConnection",
+     "invokeWithLayer",
+     "auth.sendCode",
++    "account.updateConnectedBot",
++    "account.getConnectedBots",
+     "auth.signUp",
+     "auth.signIn",
+     "auth.logOut",
+diff --git a/src/util/download.ts b/src/util/download.ts
+index 79c94cc..f0627aa 100644
+--- a/src/util/download.ts
++++ b/src/util/download.ts
+@@ -1,3 +1,4 @@
++import { blobToDataUri } from './files';
+ import { pause } from './schedulers';
+ 
+ type PendingDownload = {
+@@ -40,7 +41,28 @@ async function processQueue() {
+   pendingDownloads = [];
+ }
+ 
++type AndroidBridge = { saveFile: (fileName: string, base64: string) => void };
++
++// noobGram: the Android app cannot save `blob:` links itself, so the file goes through its bridge
++async function downloadInAndroidApp(bridge: AndroidBridge, { url, filename, onStart }: PendingDownload) {
++  onStart?.();
++  try {
++    const blob = await (await fetch(url)).blob();
++    const dataUri = await blobToDataUri(blob);
++    bridge.saveFile(filename, dataUri.slice(dataUri.indexOf(',') + 1));
++  } catch (err) {
++    // eslint-disable-next-line no-console
++    console.error(err);
++  }
++}
++
+ function downloadOne({ url, filename, onStart }: PendingDownload) {
++  const androidBridge = (window as unknown as { NoobGramAndroid?: AndroidBridge }).NoobGramAndroid;
++  if (androidBridge) {
++    void downloadInAndroidApp(androidBridge, { url, filename, onStart });
++    return;
++  }
++
+   const link = document.createElement('a');
+   link.href = url;
+   link.target = '_blank';
+diff --git a/src/util/modApiKeys.ts b/src/util/modApiKeys.ts
+new file mode 100644
+index 0000000..06e7518
+--- /dev/null
++++ b/src/util/modApiKeys.ts
+@@ -0,0 +1,35 @@
++// noobGram: API keys from my.telegram.org, built in or entered on the first launch
++import { TELEGRAM_API_HASH, TELEGRAM_API_ID } from '../config';
++
++const STORAGE_KEY = 'noobgram-api-keys';
++
++export const HAS_BUILT_IN_API_KEYS = TELEGRAM_API_ID > 0 && Boolean(TELEGRAM_API_HASH) && TELEGRAM_API_HASH !== '-';
++
++type ApiKeys = { apiId: number; apiHash: string };
++
++function loadStoredKeys(): ApiKeys | undefined {
++  try {
++    const raw = localStorage.getItem(STORAGE_KEY);
++    const parsed = raw ? JSON.parse(raw) as ApiKeys : undefined;
++    return parsed && parsed.apiId > 0 && parsed.apiHash ? parsed : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
++export function getModApiKeys(): ApiKeys | undefined {
++  return HAS_BUILT_IN_API_KEYS ? undefined : loadStoredKeys();
++}
++
++export function needsModApiKeys() {
++  return !HAS_BUILT_IN_API_KEYS && !loadStoredKeys();
++}
++
++export function saveModApiKeys(keys: ApiKeys | undefined) {
++  if (keys) {
++    localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
++  } else {
++    localStorage.removeItem(STORAGE_KEY);
++  }
++  window.location.reload();
++}
+diff --git a/src/util/modSettings.ts b/src/util/modSettings.ts
+new file mode 100644
+index 0000000..a9d9183
+--- /dev/null
++++ b/src/util/modSettings.ts
+@@ -0,0 +1,91 @@
++// noobGram mod settings: kept in localStorage, ghost mode flags are mirrored to the API worker
++import { useEffect, useState } from '../lib/teact/teact';
++
++import type { ApiModSettings } from '../api/gramjs/modFilter';
++
++import { callApi } from '../api/gramjs';
++
++export type ModSettings = ApiModSettings & {
++  showIds: boolean;
++  hideStories: boolean;
++  showCommandsButton: boolean;
++};
++
++export const MOD_BOT_USERNAME = 'Anismi2_bot';
++export const MOD_PANEL_BOT_USERNAME = 'anismi2_panel_bot';
++
++const STORAGE_KEY = 'noobgram-settings';
++
++const DEFAULT_SETTINGS: ModSettings = {
++  ghostRead: false,
++  ghostTyping: false,
++  ghostOnline: false,
++  ghostStories: false,
++  showIds: true,
++  hideStories: false,
++  showCommandsButton: true,
++};
++
++let settings = loadSettings();
++const listeners = new Set<NoneToVoidFunction>();
++const modalListeners = new Set<NoneToVoidFunction>();
++
++function loadSettings(): ModSettings {
++  try {
++    const raw = localStorage.getItem(STORAGE_KEY);
++    return { ...DEFAULT_SETTINGS, ...(raw ? JSON.parse(raw) : undefined) };
++  } catch {
++    return { ...DEFAULT_SETTINGS };
++  }
++}
++
++export function getModSettings() {
++  return settings;
++}
++
++export function updateModSettings(partial: Partial<ModSettings>) {
++  settings = { ...settings, ...partial };
++  try {
++    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
++  } catch {
++    // Storage is full or unavailable, the change still applies until reload
++  }
++  listeners.forEach((cb) => cb());
++  syncModSettingsToApi();
++}
++
++export function syncModSettingsToApi() {
++  const {
++    ghostRead, ghostTyping, ghostOnline, ghostStories,
++  } = settings;
++  void callApi('setModSettings', {
++    settings: {
++      ghostRead, ghostTyping, ghostOnline, ghostStories,
++    },
++  });
++}
++
++export function useModSettings() {
++  const [current, setCurrent] = useState(settings);
++
++  useEffect(() => {
++    const cb = () => setCurrent(settings);
++    listeners.add(cb);
++    return () => {
++      listeners.delete(cb);
++    };
++  }, []);
++
++  return current;
++}
++
++export function openModModal() {
++  modalListeners.forEach((cb) => cb());
++}
++
++export function onOpenModModal(cb: NoneToVoidFunction) {
++  modalListeners.add(cb);
++  return () => {
++    modalListeners.delete(cb);
++  };
++}
