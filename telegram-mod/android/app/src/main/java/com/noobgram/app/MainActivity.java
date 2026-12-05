@@ -77,6 +77,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
+        // Keep sizes like in the Telegram app: the system font scale must not blow the page up
+        s.setTextZoom(100);
         s.setAllowFileAccess(false);
         s.setSupportMultipleWindows(false);
         s.setUserAgentString(s.getUserAgentString() + " noobGram/1.0");

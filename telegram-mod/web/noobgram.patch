@@ -425,7 +425,7 @@ index 00013ca..d29dff4 100644
          icon="settings"
          onClick={onSelectSettings}
 diff --git a/src/components/main/Main.tsx b/src/components/main/Main.tsx
-index dc76ac2..997b543 100644
+index dc76ac2..ab7772e 100644
 --- a/src/components/main/Main.tsx
 +++ b/src/components/main/Main.tsx
 @@ -38,6 +38,7 @@ import buildClassName from '../../util/buildClassName';
@@ -436,15 +436,16 @@ index dc76ac2..997b543 100644
  import { Bundles, loadBundle } from '../../util/moduleLoader';
  import { parseInitialLocationHash, parseLocationHash } from '../../util/routing';
  import { reconcileCanceledStoryUploads } from '../../util/storyUploadQueue';
-@@ -76,6 +77,7 @@ import MessageListHistoryHandler from '../middle/MessageListHistoryHandler';
+@@ -76,6 +77,8 @@ import MessageListHistoryHandler from '../middle/MessageListHistoryHandler';
  import MiddleColumn from '../middle/MiddleColumn';
  import AudioPlayer from '../middle/panes/AudioPlayer';
  import FloatingRoundVideo from '../middle/panes/FloatingRoundVideo';
 +import ModModal from '../mod/ModModal';
++import ModTabBar from '../mod/ModTabBar';
  import ModalContainer from '../modals/ModalContainer';
  import PaymentModal from '../payment/PaymentModal.async';
  import ReceiptModal from '../payment/ReceiptModal.async';
-@@ -329,6 +331,11 @@ const Main = ({
+@@ -329,6 +332,11 @@ const Main = ({
  
    useInterval(checkAppVersion, isMasterTab ? APP_OUTDATED_TIMEOUT_MS : undefined, true);
  
@@ -456,11 +457,12 @@ index dc76ac2..997b543 100644
    // Initial API calls
    useEffect(() => {
      if (isMasterTab && isSynced) {
-@@ -698,6 +705,7 @@ const Main = ({
+@@ -698,6 +706,8 @@ const Main = ({
        />
        <GameModal openedGame={openedGame} gameTitle={gameTitle} />
        <DownloadManager />
 +      <ModModal />
++      <ModTabBar />
        <ConfettiContainer />
        {IS_WAVE_TRANSFORM_SUPPORTED && <WaveContainer />}
        <PhoneCall isActive={isPhoneCallActive} />
@@ -920,6 +922,178 @@ index 0000000..1b13e04
 +};
 +
 +export default memo(ModModal);
+diff --git a/src/components/mod/ModTabBar.module.scss b/src/components/mod/ModTabBar.module.scss
+new file mode 100644
+index 0000000..bff76d9
+--- /dev/null
++++ b/src/components/mod/ModTabBar.module.scss
+@@ -0,0 +1,57 @@
++.root {
++  position: fixed;
++  z-index: 15;
++  right: 0;
++  bottom: 0;
++  left: 0;
++
++  display: flex;
++
++  height: calc(var(--noobgram-tabbar-height, 3.5rem) + env(safe-area-inset-bottom, 0px));
++  padding-bottom: env(safe-area-inset-bottom, 0px);
++  border-top: 1px solid var(--color-borders);
++
++  background: var(--color-background);
++}
++
++.tab {
++  display: flex;
++  flex: 1;
++  flex-direction: column;
++  gap: 0.125rem;
++  align-items: center;
++  justify-content: center;
++
++  padding: 0;
++  border: none;
++
++  font-size: 0.75rem;
++  color: var(--color-text-secondary);
++
++  background: none;
++  outline: none;
++
++  -webkit-tap-highlight-color: transparent;
++}
++
++.icon {
++  font-size: 1.5rem;
++}
++
++.title {
++  font-weight: var(--font-weight-medium);
++}
++
++.active {
++  color: var(--color-primary);
++}
++
++:global(body.noobgram-with-tabbar) {
++  --noobgram-tabbar-height: 3.5rem;
++
++  @media (max-width: 600px) {
++    :global(#LeftColumn) {
++      bottom: calc(var(--noobgram-tabbar-height) + env(safe-area-inset-bottom, 0px)) !important;
++    }
++  }
++}
+diff --git a/src/components/mod/ModTabBar.tsx b/src/components/mod/ModTabBar.tsx
+new file mode 100644
+index 0000000..914c8ef
+--- /dev/null
++++ b/src/components/mod/ModTabBar.tsx
+@@ -0,0 +1,103 @@
++import { memo, useEffect } from '../../lib/teact/teact';
++import { getActions, withGlobal } from '../../global';
++
++import type { IconName } from '../../types/icons';
++import { LeftColumnContent, SettingsScreens } from '../../types';
++
++import { selectCurrentChat, selectTabState } from '../../global/selectors';
++import buildClassName from '../../util/buildClassName';
++import { openModModal } from '../../util/modSettings';
++
++import useAppLayout from '../../hooks/useAppLayout';
++
++import Icon from '../common/icons/Icon';
++
++import styles from './ModTabBar.module.scss';
++
++type StateProps = {
++  contentKey?: LeftColumnContent;
++  settingsScreen?: SettingsScreens;
++  isChatOpen: boolean;
++};
++
++type Tab = 'chats' | 'contacts' | 'mod' | 'settings';
++
++const BODY_CLASS = 'noobgram-with-tabbar';
++
++const TABS: { id: Tab; title: string; icon: IconName }[] = [
++  { id: 'chats', title: 'Чаты', icon: 'chats-badge' },
++  { id: 'contacts', title: 'Контакты', icon: 'user' },
++  { id: 'mod', title: 'noobGram', icon: 'bots' },
++  { id: 'settings', title: 'Настройки', icon: 'settings' },
++];
++
++// noobGram: bottom tabs on phones, like the Telegram Android app
++const ModTabBar = ({ contentKey, settingsScreen, isChatOpen }: StateProps) => {
++  const { openLeftColumnContent, openSettingsScreen } = getActions();
++  const { isMobile } = useAppLayout();
++
++  const activeTab: Tab | undefined = contentKey === undefined || contentKey === LeftColumnContent.ChatList
++    ? 'chats'
++    : contentKey === LeftColumnContent.Contacts
++      ? 'contacts'
++      : contentKey === LeftColumnContent.Settings
++        && (settingsScreen === undefined || settingsScreen === SettingsScreens.Main)
++        ? 'settings'
++        : undefined;
++
++  const isShown = isMobile && !isChatOpen && activeTab !== undefined;
++
++  useEffect(() => {
++    document.body.classList.toggle(BODY_CLASS, isShown);
++  }, [isShown]);
++
++  const handleClick = (tab: Tab) => {
++    switch (tab) {
++      case 'chats':
++        openSettingsScreen({ screen: undefined });
++        openLeftColumnContent({ contentKey: undefined });
++        break;
++      case 'contacts':
++        openSettingsScreen({ screen: undefined });
++        openLeftColumnContent({ contentKey: LeftColumnContent.Contacts });
++        break;
++      case 'mod':
++        openModModal();
++        break;
++      case 'settings':
++        openLeftColumnContent({ contentKey: LeftColumnContent.Settings });
++        openSettingsScreen({ screen: SettingsScreens.Main });
++        break;
++    }
++  };
++
++  if (!isShown) return undefined;
++
++  return (
++    <nav className={styles.root}>
++      {TABS.map(({ id, title, icon }) => (
++        <button
++          key={id}
++          type="button"
++          className={buildClassName(styles.tab, activeTab === id && styles.active)}
++          onClick={() => handleClick(id)}
++        >
++          <Icon name={icon} className={styles.icon} />
++          <span className={styles.title}>{title}</span>
++        </button>
++      ))}
++    </nav>
++  );
++};
++
++export default memo(withGlobal(
++  (global): Complete<StateProps> => {
++    const { leftColumn } = selectTabState(global);
++
++    return {
++      contentKey: leftColumn.contentKey,
++      settingsScreen: leftColumn.settingsScreen,
++      isChatOpen: Boolean(selectCurrentChat(global)),
++    };
++  },
++)(ModTabBar));
 diff --git a/src/components/mod/modCommands.ts b/src/components/mod/modCommands.ts
 new file mode 100644
 index 0000000..67876aa
